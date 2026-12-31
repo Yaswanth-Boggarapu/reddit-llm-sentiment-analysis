@@ -1,0 +1,464 @@
+---
+title: "Sentiment Analysis of Public Opinion on LLMs"
+author: "Yaswanth Boggarapu"
+date: today
+format:
+  pdf:
+    documentclass: article
+    fontsize: 10pt
+    geometry: margin=0.95in
+    mainfont: "TeX Gyre Pagella"
+    sansfont: "TeX Gyre Heros"
+    monofont: "DejaVu Sans Mono"
+    monofontoptions:
+      - Scale=0.82
+    fig-pos: H
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    colorlinks: true
+    linkcolor: accent
+    urlcolor: accent
+    highlight-style: github
+    code-block-bg: "#F6F8FA"
+    code-block-border-left: "#1F4E79"
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{xcolor}
+        \definecolor{accent}{HTML}{1F4E79}
+        \usepackage{titlesec}
+        \titleformat{\section}
+          {\Large\bfseries\sffamily\color{accent}}{\thesection}{0.8em}{}
+        \titleformat{\subsection}
+          {\large\bfseries\sffamily\color{accent!85!black}}{\thesubsection}{0.8em}{}
+        \titlespacing{\section}{0pt}{16pt plus 2pt}{8pt}
+        \titlespacing{\subsection}{0pt}{12pt plus 2pt}{6pt}
+        \newcommand{\sectionbreak}{}
+        \usepackage{fancyhdr}
+        \pagestyle{fancy}
+        \fancyhead[L]{\small\itshape Sentiment analysis system}
+        \fancyhead[R]{\small\thepage}
+        \fancyfoot[C]{}
+        \renewcommand{\headrulewidth}{0.3pt}
+        \usepackage{float}
+        \floatplacement{table}{H}
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+<!-- 
+This document is the executable implementation of the pipeline described in the
+dissertation draft. Each section is one stage: preprocessing, VADER
+silver-labelling, transformer fine-tuning, evaluation, and the research question
+analysis. Rendering the document runs the whole system. The training stage is
+guarded, so if a fine-tuned model already exists on disk it is reused rather
+than retrained; delete `../models/distilbert/best` to force a full retrain. -->
+
+```{=latex}
+\renewcommand{\sectionbreak}{\clearpage}
+```
+
+# Setup
+
+```{python}
+#| label: setup
+from pathlib import Path
+import ast
+import re
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import torch
+from sklearn.metrics import (accuracy_score, classification_report,
+                             confusion_matrix, f1_score,
+                             precision_recall_fscore_support)
+from sklearn.model_selection import train_test_split
+from transformers import (AutoModelForSequenceClassification, AutoTokenizer,
+                          Trainer, TrainingArguments)
+from transformers.utils import logging as hf_logging
+from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+
+hf_logging.set_verbosity_error()
+hf_logging.disable_progress_bar()
+
+RAW = Path("../data/reddit_llm_final.csv")
+DATA = Path("../data")
+MODEL_DIR = Path("../models/distilbert")
+OUT = Path("../outputs")
+for d in (DATA, MODEL_DIR, OUT):
+    d.mkdir(parents=True, exist_ok=True)
+
+LABELS = ["negative", "neutral", "positive"]
+LABEL2ID = {l: i for i, l in enumerate(LABELS)}
+SENT_COLORS = {"negative": "#D64550", "neutral": "#AEB6BF",
+               "positive": "#3E9C56"}
+ACCENT = "#1F4E79"
+SEED = 42
+DEVICE = "mps" if torch.backends.mps.is_available() else "cpu"
+
+plt.rcParams.update({
+    "figure.dpi": 150,
+    "font.size": 9,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.grid": True,
+    "axes.axisbelow": True,
+    "grid.alpha": 0.25,
+    "grid.linestyle": "--",
+    "axes.titleweight": "bold",
+    "axes.titlesize": 11,
+    "axes.titlecolor": ACCENT,
+    "axes.labelsize": 9,
+    "axes.labelcolor": "#333333",
+    "xtick.labelsize": 8,
+    "ytick.labelsize": 8,
+    "legend.frameon": False,
+    "legend.fontsize": 8,
+})
+```
+
+# Stage 1: preprocessing
+
+URLs and markdown formatting are removed, AutoModerator and deleted posts are
+dropped, duplicates are removed, and title and body are joined into one text
+field. Punctuation and capitalisation are kept because VADER uses both as
+intensity signals.
+
+```{python}
+#| label: preprocess
+URL_RE = re.compile(r"https?://\S+|www\.\S+")
+MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+MD_FORMAT_RE = re.compile(r"[*_~`#>|]+")
+HTML_ENTITY_RE = re.compile(r"&(amp|lt|gt|nbsp|#x200b|#8203);", re.IGNORECASE)
+WHITESPACE_RE = re.compile(r"\s+")
+
+def clean_text(text):
+    if not isinstance(text, str):
+        return ""
+    text = HTML_ENTITY_RE.sub(" ", text)
+    text = URL_RE.sub(" ", text)
+    text = MD_LINK_RE.sub(r"\1", text)
+    text = MD_FORMAT_RE.sub(" ", text)
+    return WHITESPACE_RE.sub(" ", text).strip()
+
+df = pd.read_csv(RAW)
+n_raw = len(df)
+df["selftext"] = df["selftext"].fillna("")
+df = df[df["author"].str.lower() != "automoderator"]
+df = df[~df["selftext"].isin(["[deleted]", "[removed]"])]
+df = df.drop_duplicates(subset=["title", "selftext"])
+df["clean_text"] = (df["title"].fillna("") + " " + df["selftext"]).apply(clean_text)
+df = df[df["clean_text"].str.len() >= 5].reset_index(drop=True)
+
+print(f"{n_raw} raw posts -> {len(df)} after cleaning")
+```
+
+# Stage 2: VADER silver-labelling
+
+Each post gets a VADER compound score, converted to a three-class label with
+the standard thresholds from Hutto and Gilbert (2014): $\geq 0.05$ positive,
+$\leq -0.05$ negative, otherwise neutral. These labels are the silver-standard
+training data for the transformer.
+
+```{python}
+#| label: vader
+analyzer = SentimentIntensityAnalyzer()
+df["vader_compound"] = df["clean_text"].apply(
+    lambda t: analyzer.polarity_scores(t)["compound"])
+df["vader_label"] = pd.cut(df["vader_compound"],
+                           bins=[-1.01, -0.05, 0.0499, 1.01],
+                           labels=["negative", "neutral", "positive"]).astype(str)
+dist = df["vader_label"].value_counts()
+```
+
+```{python}
+#| label: tbl-vader
+#| echo: false
+#| output: asis
+tbl = pd.DataFrame({
+    "Posts": [dist[l] for l in LABELS],
+    "Share": [f"{dist[l] / len(df):.1%}" for l in LABELS],
+}, index=[l.capitalize() for l in LABELS])
+tbl.index.name = "Label"
+print(tbl.to_markdown())
+print("\n: VADER silver-label distribution")
+```
+
+The distribution is clearly imbalanced towards positive, which is why the
+evaluation below reports macro-averaged metrics rather than accuracy alone.
+
+# Stage 3: transformer fine-tuning
+
+The data are split 70/15/15 into training, validation, and test sets,
+stratified by label. DistilBERT is fine-tuned with AdamW and a linear
+learning-rate schedule, and the checkpoint with the best validation macro F1
+is kept. The split assignment is stored on disk so that every later run
+evaluates on exactly the same test posts.
+
+```{python}
+#| label: train
+splits_path = DATA / "splits.csv"
+if splits_path.exists():
+    df = df.merge(pd.read_csv(splits_path), on="post_id")
+else:
+    train_part, rest = train_test_split(df, test_size=0.30, random_state=SEED,
+                                        stratify=df["vader_label"])
+    val_part, test_part = train_test_split(rest, test_size=0.50,
+                                           random_state=SEED,
+                                           stratify=rest["vader_label"])
+    df["split"] = "train"
+    df.loc[val_part.index, "split"] = "val"
+    df.loc[test_part.index, "split"] = "test"
+    df[["post_id", "split"]].to_csv(splits_path, index=False)
+print(df["split"].value_counts().to_dict())
+
+class PostDataset(torch.utils.data.Dataset):
+    def __init__(self, texts, labels, tokenizer, max_length=256):
+        self.enc = tokenizer(list(texts), truncation=True, padding=True,
+                             max_length=max_length)
+        self.labels = [LABEL2ID[l] for l in labels]
+    def __len__(self):
+        return len(self.labels)
+    def __getitem__(self, i):
+        item = {k: torch.tensor(v[i]) for k, v in self.enc.items()}
+        item["labels"] = torch.tensor(self.labels[i])
+        return item
+
+BEST = MODEL_DIR / "best"
+if BEST.exists():
+    print("found fine-tuned model on disk, skipping training")
+    tokenizer = AutoTokenizer.from_pretrained(BEST)
+    model = AutoModelForSequenceClassification.from_pretrained(BEST)
+else:
+    tokenizer = AutoTokenizer.from_pretrained("distilbert-base-uncased")
+    model = AutoModelForSequenceClassification.from_pretrained(
+        "distilbert-base-uncased", num_labels=3,
+        id2label=dict(enumerate(LABELS)), label2id=LABEL2ID)
+    datasets = {s: PostDataset(p["clean_text"], p["vader_label"], tokenizer)
+                for s, p in df.groupby("split")}
+
+    def compute_metrics(eval_pred):
+        logits, labels = eval_pred
+        preds = np.argmax(logits, axis=-1)
+        return {"accuracy": accuracy_score(labels, preds),
+                "macro_f1": f1_score(labels, preds, average="macro")}
+
+    args = TrainingArguments(
+        output_dir=str(MODEL_DIR / "checkpoints"),
+        num_train_epochs=3, per_device_train_batch_size=16,
+        per_device_eval_batch_size=32, learning_rate=2e-5,
+        lr_scheduler_type="linear", warmup_ratio=0.1,
+        eval_strategy="epoch", save_strategy="epoch",
+        load_best_model_at_end=True, metric_for_best_model="macro_f1",
+        save_total_limit=1, logging_steps=50, seed=SEED, report_to="none")
+    trainer = Trainer(model=model, args=args,
+                      train_dataset=datasets["train"],
+                      eval_dataset=datasets["val"],
+                      compute_metrics=compute_metrics)
+    trainer.train()
+    trainer.save_model(str(BEST))
+    tokenizer.save_pretrained(str(BEST))
+```
+
+# Stage 4: evaluation on the held-out test split
+
+```{python}
+#| label: predict-fn
+def predict(texts, batch_size=64, max_length=256):
+    model.to(DEVICE).eval()
+    preds = []
+    for i in range(0, len(texts), batch_size):
+        batch = tokenizer(list(texts[i:i + batch_size]), truncation=True,
+                          padding=True, max_length=max_length,
+                          return_tensors="pt")
+        batch = {k: v.to(DEVICE) for k, v in batch.items()}
+        with torch.no_grad():
+            logits = model(**batch).logits
+        preds.extend(logits.argmax(dim=-1).cpu().tolist())
+    return [LABELS[p] for p in preds]
+
+test = df[df["split"] == "test"].reset_index(drop=True)
+test["pred"] = predict(test["clean_text"].tolist())
+
+acc = accuracy_score(test["vader_label"], test["pred"])
+p, r, f1, _ = precision_recall_fscore_support(
+    test["vader_label"], test["pred"], average="macro", zero_division=0)
+print(f"accuracy {acc:.4f}  macro P {p:.4f}  macro R {r:.4f}  macro F1 {f1:.4f}\n")
+print(classification_report(test["vader_label"], test["pred"], zero_division=0))
+```
+
+```{python}
+#| label: fig-confusion
+#| fig-cap: "Confusion matrix on the held-out test split (rows: VADER label, columns: model prediction)."
+#| fig-width: 5
+#| fig-height: 4
+cm = confusion_matrix(test["vader_label"], test["pred"], labels=LABELS)
+fig, ax = plt.subplots(figsize=(5, 4))
+sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", square=True, cbar=False,
+            linewidths=1, linecolor="white",
+            xticklabels=LABELS, yticklabels=LABELS, ax=ax,
+            annot_kws={"fontsize": 11})
+ax.set_xlabel("Predicted")
+ax.set_ylabel("VADER label")
+ax.grid(False)
+plt.tight_layout()
+plt.show()
+```
+
+The model agrees with VADER most reliably on positive posts and least on
+negative ones, which mirrors the class imbalance in the training labels.
+Misclassified posts are exported for the error analysis chapter.
+
+```{python}
+#| label: errors
+errors = test[test["pred"] != test["vader_label"]]
+errors[["post_id", "subreddit", "clean_text", "vader_compound",
+        "vader_label", "pred"]].to_csv(OUT / "errors_distilbert.csv",
+                                       index=False)
+print(f"{len(errors)} misclassified posts written to ../outputs/")
+```
+
+# Stage 5: research question analysis
+
+The fine-tuned model is applied to every post in the corpus. Predictions are
+cached on disk so re-rendering does not repeat inference.
+
+```{python}
+#| label: full-inference
+pred_path = OUT / "predictions_distilbert.csv"
+if pred_path.exists():
+    df["sentiment"] = df.merge(pd.read_csv(pred_path), on="post_id",
+                               how="left")["sentiment"].values
+else:
+    df["sentiment"] = predict(df["clean_text"].tolist())
+    df[["post_id", "sentiment"]].to_csv(pred_path, index=False)
+
+df["llm"] = df["llm"].apply(ast.literal_eval)
+df["month"] = pd.to_datetime(df["created_date"]).dt.to_period("M")
+```
+
+## RQ1: overall sentiment distribution
+
+```{python}
+#| label: fig-rq1
+#| fig-cap: "Overall sentiment distribution across all posts."
+#| fig-width: 5
+#| fig-height: 3.2
+rq1 = df["sentiment"].value_counts(normalize=True).reindex(LABELS)
+fig, ax = plt.subplots(figsize=(5, 3.2))
+ax.bar(rq1.index, rq1.values, color=[SENT_COLORS[l] for l in LABELS],
+       edgecolor="white", linewidth=0.8, width=0.65)
+for i, v in enumerate(rq1.values):
+    ax.text(i, v + 0.015, f"{v:.1%}", ha="center", fontsize=9,
+            fontweight="bold", color="#333333")
+ax.set_ylabel("Share of posts")
+ax.set_ylim(0, rq1.max() * 1.15)
+ax.grid(axis="x", visible=False)
+plt.tight_layout()
+plt.show()
+```
+
+## RQ2: sentiment by community
+
+```{python}
+#| label: fig-rq2
+#| fig-cap: "Sentiment shares by subreddit, sorted by positive share."
+#| fig-width: 7
+#| fig-height: 3.8
+rq2 = (df.groupby("subreddit")["sentiment"]
+         .value_counts(normalize=True).unstack(fill_value=0)
+         .sort_values("positive"))
+fig, ax = plt.subplots(figsize=(7, 3.8))
+rq2[LABELS].plot(kind="barh", stacked=True, ax=ax, width=0.7,
+                 color=[SENT_COLORS[l] for l in LABELS],
+                 edgecolor="white", linewidth=0.8)
+ax.set_xlabel("Share of posts")
+ax.set_ylabel("")
+ax.set_xlim(0, 1)
+ax.legend(loc="lower right", ncols=3, bbox_to_anchor=(1, 1.02))
+ax.grid(axis="y", visible=False)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: tbl-rq2
+#| echo: false
+#| output: asis
+print(rq2[LABELS].round(3).to_markdown())
+print("\n: Sentiment shares by subreddit")
+```
+
+## RQ3: sentiment by LLM discussed
+
+Posts count once for every model they mention; models with fewer than 100
+mentions are excluded.
+
+```{python}
+#| label: fig-rq3
+#| fig-cap: "Sentiment shares by LLM discussed (at least 100 mentions)."
+#| fig-width: 7
+#| fig-height: 3.2
+exploded = df.explode("llm")
+counts = exploded["llm"].value_counts()
+rq3 = (exploded[exploded["llm"].isin(counts[counts >= 100].index)]
+       .groupby("llm")["sentiment"]
+       .value_counts(normalize=True).unstack(fill_value=0)
+       .sort_values("positive"))
+fig, ax = plt.subplots(figsize=(7, 3.2))
+rq3[LABELS].plot(kind="barh", stacked=True, ax=ax, width=0.7,
+                 color=[SENT_COLORS[l] for l in LABELS],
+                 edgecolor="white", linewidth=0.8)
+ax.set_xlabel("Share of posts")
+ax.set_ylabel("")
+ax.set_xlim(0, 1)
+ax.legend(loc="lower right", ncols=3, bbox_to_anchor=(1, 1.02))
+ax.grid(axis="y", visible=False)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: tbl-rq3
+#| echo: false
+#| output: asis
+print(rq3[LABELS].round(3).to_markdown())
+print("\n: Sentiment shares by LLM discussed")
+```
+
+## RQ4: sentiment over time
+
+Because of the API's recency limit, most communities are concentrated in late
+May 2026. The temporal comparison is therefore restricted to communities whose
+posts span at least six distinct months.
+
+```{python}
+#| label: fig-rq4
+#| fig-cap: "Monthly sentiment shares in communities with adequate temporal coverage."
+#| fig-width: 7
+#| fig-height: 3.5
+coverage = df.groupby("subreddit")["month"].nunique()
+covered = coverage[coverage >= 6].index.tolist()
+print(f"communities spanning >= 6 months: {covered}")
+
+sub = df[df["subreddit"].isin(covered)]
+monthly = (sub.groupby(["subreddit", "month"])["sentiment"]
+             .value_counts(normalize=True).unstack(fill_value=0))
+fig, axes = plt.subplots(1, len(covered), figsize=(7, 3.5), squeeze=False)
+for ax, name in zip(axes[0], covered):
+    m = monthly.loc[name]
+    for label in LABELS:
+        ax.plot(m.index.astype(str), m[label], marker="o", label=label,
+                color=SENT_COLORS[label], linewidth=1.8, markersize=4.5)
+    ax.set_title(f"r/{name}")
+    ax.set_ylabel("Share of posts")
+    ax.set_ylim(0, 1)
+    ax.tick_params(axis="x", rotation=45)
+    ax.legend(ncols=3, loc="upper left")
+plt.tight_layout()
+plt.show()
+```
