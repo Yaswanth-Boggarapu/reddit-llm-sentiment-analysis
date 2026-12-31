@@ -1,0 +1,13 @@
+# Packages imported by the included code.
+# Original versions were not recorded, so these are unpinned.
+# Rendering analysis/system_analysis.qmd also needs Quarto and LaTeX.
+matplotlib
+numpy
+pandas
+requests
+scikit-learn
+seaborn
+tabulate
+torch
+transformers
+vaderSentiment

@@ -1,0 +1,36 @@
+# Raw and intermediate data: contains post text and usernames, never publish
+data/
+*.csv
+*.parquet
+*.jsonl
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+
+# Model weights and checkpoints
+models/
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+checkpoints/
+
+# Generated outputs, published EDA figures in figures/ are tracked deliberately
+outputs/
+*.pdf
+analysis/*.pdf
+analysis/*.html
+analysis/*_files/
+
+# Python and tooling caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+.cache/
+.DS_Store
